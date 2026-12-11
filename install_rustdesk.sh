@@ -1,4 +1,4 @@
-
+#!/usr/bin/env bash
 # Before using the user needs to run the following:
 
 #  sed -i 's/\r$//' install_rustdesk.*
@@ -7,7 +7,6 @@
 
 
 
-#!/usr/bin/env bash
 set -euo pipefail
 
 # Default settings used if install_rustdesk.ini is absent
@@ -16,7 +15,8 @@ RELAY_SERVER=""
 KEY=""
 ENABLE_REMOTE_CONFIGURATION_MODIFICATION="off"
 
-INI_FILE="./install_rustdesk.ini"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INI_FILE="$SCRIPT_DIR/install_rustdesk.ini"
 
 if [ "$EUID" -eq 0 ]; then
     echo "Please run this script as a normal user, not with sudo."
@@ -78,7 +78,8 @@ fi
 if [ -f "$INI_FILE" ]; then
     echo "Reading settings from $INI_FILE..."
 
-    while IFS='=' read -r key value; do
+    while IFS='=' read -r key value || [ -n "$key$value" ]; do
+        value="${value%$'\r'}"
         key="$(echo "$key" | xargs)"
         value="$(echo "$value" | sed "s/^['\"]//; s/['\"]$//" | xargs)"
 
@@ -104,10 +105,13 @@ case "${ENABLE_REMOTE_CONFIGURATION_MODIFICATION,,}" in
         ;;
 esac
 
-# RustDesk's command-line option setter is needed on some Ubuntu builds
-# because the service rewrites RustDesk2.toml at startup.  Keep the
-# original TOML method for Raspberry Pi / Raspberry Pi OS, where it is
-# already proven to work.
+# Newer RustDesk builds on Ubuntu and Trixie require live option updates.
+# Keep the proven legacy TOML procedure for Buster and other systems.
+USE_LIVE_OPTIONS=0
+if [ "$OS_ID" = "ubuntu" ] || [ "$CODENAME" = "trixie" ]; then
+    USE_LIVE_OPTIONS=1
+fi
+
 add_default_port_if_missing() {
     local value="$1"
     local port="$2"
@@ -233,6 +237,7 @@ ROOT_CONFIG_DIR="/root/.config/rustdesk"
 mkdir -p "$USER_CONFIG_DIR"
 sudo mkdir -p "$ROOT_CONFIG_DIR"
 
+if [ "$USE_LIVE_OPTIONS" -eq 0 ]; then
 echo "Writing RustDesk server settings..."
 
 cat > "$USER_CONFIG_DIR/RustDesk2.toml" <<EOF
@@ -249,25 +254,6 @@ EOF
 
 sudo cp "$USER_CONFIG_DIR/RustDesk2.toml" "$ROOT_CONFIG_DIR/RustDesk2.toml"
 
-if [ "$OS_ID" = "ubuntu" ]; then
-    echo "Applying RustDesk server settings using rustdesk --option for Ubuntu..."
-
-    UBUNTU_ID_SERVER="$(add_default_port_if_missing "$ID_SERVER" "21116")"
-    UBUNTU_RELAY_SERVER="$(add_default_port_if_missing "$RELAY_SERVER" "21117")"
-
-    if [ -n "$UBUNTU_ID_SERVER" ]; then
-        sudo rustdesk --option custom-rendezvous-server "$UBUNTU_ID_SERVER" || true
-    fi
-
-    if [ -n "$UBUNTU_RELAY_SERVER" ]; then
-        sudo rustdesk --option relay-server "$UBUNTU_RELAY_SERVER" || true
-    fi
-
-    if [ -n "$KEY" ]; then
-        sudo rustdesk --option key "$KEY" || true
-    fi
-
-    sudo rustdesk --option allow-remote-config-modification "$ALLOW_REMOTE_CONFIG_MODIFICATION" || true
 fi
 
 echo "Starting RustDesk service so it creates RustDesk.toml..."
@@ -275,28 +261,7 @@ sudo systemctl enable --now rustdesk
 sleep 20
 
 echo "Stopping RustDesk service while applying station ID..."
-sudo systemctl stop rustdesk 2>/dev/null || true
-
-if [ "$OS_ID" = "ubuntu" ]; then
-    echo "Re-applying RustDesk server settings using rustdesk --option for Ubuntu..."
-
-    UBUNTU_ID_SERVER="$(add_default_port_if_missing "$ID_SERVER" "21116")"
-    UBUNTU_RELAY_SERVER="$(add_default_port_if_missing "$RELAY_SERVER" "21117")"
-
-    if [ -n "$UBUNTU_ID_SERVER" ]; then
-        sudo rustdesk --option custom-rendezvous-server "$UBUNTU_ID_SERVER" || true
-    fi
-
-    if [ -n "$UBUNTU_RELAY_SERVER" ]; then
-        sudo rustdesk --option relay-server "$UBUNTU_RELAY_SERVER" || true
-    fi
-
-    if [ -n "$KEY" ]; then
-        sudo rustdesk --option key "$KEY" || true
-    fi
-
-    sudo rustdesk --option allow-remote-config-modification "$ALLOW_REMOTE_CONFIG_MODIFICATION" || true
-fi
+sudo systemctl stop rustdesk
 
 ROOT_TOML="$ROOT_CONFIG_DIR/RustDesk.toml"
 sudo touch "$ROOT_TOML"
@@ -349,6 +314,53 @@ done
 if [ "$RUSTDESK_READY" -ne 1 ]; then
     echo "WARNING: RustDesk did not report ready status within 60 seconds."
     echo "Continuing with password configuration anyway."
+fi
+
+# Apply settings through the running service, as tested on Trixie 1.5.5.
+EXPECTED_ID_SERVER="$(add_default_port_if_missing "$ID_SERVER" "21116")"
+EXPECTED_RELAY_SERVER="$(add_default_port_if_missing "$RELAY_SERVER" "21117")"
+
+verify_option() {
+    local name="$1" expected="$2" actual
+    if ! actual="$(sudo rustdesk --option "$name")"; then
+        echo "ERROR: Could not read RustDesk option $name." >&2
+        return 1
+    fi
+    if [ "$actual" != "$expected" ]; then
+        echo "ERROR: RustDesk option $name does not match the requested setting." >&2
+        return 1
+    fi
+}
+
+verify_live_options() {
+    local failed=0
+    verify_option custom-rendezvous-server "$EXPECTED_ID_SERVER" || failed=1
+    verify_option relay-server "$EXPECTED_RELAY_SERVER" || failed=1
+    verify_option key "$KEY" || failed=1
+    verify_option allow-remote-config-modification "$ALLOW_REMOTE_CONFIG_MODIFICATION" || failed=1
+    return "$failed"
+}
+
+apply_live_options() {
+    local attempt
+    for attempt in {1..5}; do
+        echo "Applying RustDesk server settings (attempt $attempt of 5)..."
+        if sudo rustdesk --option custom-rendezvous-server "$EXPECTED_ID_SERVER" &&
+           sudo rustdesk --option relay-server "$EXPECTED_RELAY_SERVER" &&
+           sudo rustdesk --option key "$KEY" &&
+           sudo rustdesk --option allow-remote-config-modification "$ALLOW_REMOTE_CONFIG_MODIFICATION" &&
+           verify_live_options; then
+            echo "RustDesk server settings verified."
+            return 0
+        fi
+        sleep 5
+    done
+    echo "ERROR: RustDesk server settings could not be applied and verified." >&2
+    return 1
+}
+
+if [ "$USE_LIVE_OPTIONS" -eq 1 ]; then
+    apply_live_options
 fi
 
 set_rustdesk_password() {
@@ -412,6 +424,23 @@ if [ "$PASSWORD_SET" -ne 1 ]; then
     echo "You can set it manually with:"
     echo "sudo rustdesk --password '<password>'"
     exit 1
+fi
+
+if [ "$USE_LIVE_OPTIONS" -eq 1 ]; then
+    echo "Verifying RustDesk server settings after the service restart..."
+    verified=0
+    for attempt in {1..5}; do
+        if verify_live_options; then
+            verified=1
+            break
+        fi
+        sleep 5
+    done
+    if [ "$verified" -ne 1 ]; then
+        echo "ERROR: RustDesk server settings did not survive the restart." >&2
+        exit 1
+    fi
+    echo "All four RustDesk server settings survived the restart."
 fi
 
 # On Raspberry Pi OS Trixie with labwc/Wayland, avoid the interactive
@@ -485,9 +514,9 @@ echo "Station: $STATION"
 echo "ID server: $ID_SERVER"
 echo "Relay server: $RELAY_SERVER"
 echo "Remote configuration modification: $ENABLE_REMOTE_CONFIGURATION_MODIFICATION"
-if [ "$OS_ID" = "ubuntu" ]; then
-    echo "Ubuntu option ID server: ${UBUNTU_ID_SERVER:-}"
-    echo "Ubuntu option relay server: ${UBUNTU_RELAY_SERVER:-}"
+if [ "$USE_LIVE_OPTIONS" -eq 1 ]; then
+    echo "Verified option ID server: $EXPECTED_ID_SERVER"
+    echo "Verified option relay server: $EXPECTED_RELAY_SERVER"
 fi
 echo "RustDesk ID:"
 sudo rustdesk --get-id || true
